@@ -148,7 +148,7 @@ lv_obj_t *setup_boat_info_box()
 void setup_copyright_box()
 {
     // Create white container
-    lv_coord_t containerXSize = 450;
+    lv_coord_t containerXSize = 400;
     lv_coord_t containerYSize = 50;
     lv_coord_t containerYPos = LCD_V_RES - containerYSize;
     lv_coord_t containerXPos = LCD_H_RES - containerXSize;
@@ -160,7 +160,9 @@ void setup_copyright_box()
 
     // Create label
     lv_obj_t *label = lv_label_create(copyright_box);
-    lv_label_set_text(label, "Map data from (C) OpenStreetMap");
+    lv_obj_align(label, LV_ALIGN_TOP_LEFT, 0, -10);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_12, 0);
+    lv_label_set_text(label, "Map data from (C) OpenStreetMap\nAIS data from Open Water Software, LLC");
 }
 
 // Puts ship's name, position and last timepoint into given text label
