@@ -131,16 +131,36 @@ lv_obj_t *setup_boat_info_box()
     // Create white container
     lv_coord_t containerXSize = 225;
     lv_coord_t containerYSize = 120;
+    lv_coord_t containerXPos = 0;
     lv_coord_t containerYPos = LCD_V_RES - containerYSize;
+
     lv_obj_t *boat_info_box = lv_obj_create(lv_scr_act());
     lv_obj_set_scroll_dir(boat_info_box, LV_DIR_HOR); // Allow horizontal scrolling only
     lv_obj_set_size(boat_info_box, containerXSize, containerYSize);
-    lv_obj_set_pos(boat_info_box, 0, containerYPos);
+    lv_obj_set_pos(boat_info_box, containerXPos, containerYPos);
 
     // Create label
     lv_obj_t *label = lv_label_create(boat_info_box);
     lv_label_set_text(label, "Waiting for data...");
     return label;
+}
+
+void setup_copyright_box()
+{
+    // Create white container
+    lv_coord_t containerXSize = 450;
+    lv_coord_t containerYSize = 50;
+    lv_coord_t containerYPos = LCD_V_RES - containerYSize;
+    lv_coord_t containerXPos = LCD_H_RES - containerXSize;
+
+    lv_obj_t *copyright_box = lv_obj_create(lv_scr_act());
+    lv_obj_set_scroll_dir(copyright_box, LV_DIR_HOR); // Allow horizontal scrolling only
+    lv_obj_set_size(copyright_box, containerXSize, containerYSize);
+    lv_obj_set_pos(copyright_box, containerXPos, containerYPos);
+
+    // Create label
+    lv_obj_t *label = lv_label_create(copyright_box);
+    lv_label_set_text(label, "Map data from (C) OpenStreetMap");
 }
 
 // Puts ship's name, position and last timepoint into given text label
@@ -224,6 +244,7 @@ void app_main(void)
     setup_aisstream(mmsi);
 
     // Add small widgets
+    setup_copyright_box();
     create_sidebar_with_buttons();
     lv_obj_t *stateMarker = setup_state_marker();
     lv_obj_t *boat_info_box = setup_boat_info_box();
