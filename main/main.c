@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 #include "lvgl.h"
@@ -168,7 +169,7 @@ void setup_copyright_box()
 // Puts ship's name, position and last timepoint into given text label
 void update_text_label(lv_obj_t *label, const struct AIS_DATA *aisData)
 {
-    char labelBuffer[100];
+    char labelBuffer[192];
     char latitudeBuffer[20];
     char longitudeBuffer[20];
 
@@ -176,8 +177,15 @@ void update_text_label(lv_obj_t *label, const struct AIS_DATA *aisData)
     decimal_to_dms(aisData->longitude, longitudeBuffer, false);
 
     char timeBuffer[9]; // HH:MM:SS is 8 characters + 1 for null terminator
-    strncpy(timeBuffer, aisData->time_utc + 11, 8);
-    timeBuffer[8] = '\0';
+    if (strlen(aisData->time_utc) >= 19)
+    {
+        memcpy(timeBuffer, aisData->time_utc + 11, 8);
+        timeBuffer[8] = '\0';
+    }
+    else
+    {
+        timeBuffer[0] = '\0';
+    }
 
     snprintf(labelBuffer, sizeof(labelBuffer), "%s\n%s\n%s\n%s %s", aisData->shipName, latitudeBuffer, longitudeBuffer, timeBuffer, "UTC");
     lv_label_set_text(label, labelBuffer);

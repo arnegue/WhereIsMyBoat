@@ -21,9 +21,7 @@ char ship_mmsi[MMSI_LENGTH];
 struct AIS_DATA lastAisData = {
     .latitude = 0,
     .longitude = 0,
-    .time_utc = "",
     .mmsi = 0,
-    .shipName = "",
     .validity = NO_CONNECTION};
 
 bool sendSinceLastConnection = false;
@@ -146,7 +144,7 @@ static void parse_openwaters_message(const esp_websocket_event_data_t *data)
             if (shipName->valuestring != NULL && strlen(shipName->valuestring))
             {
                 ESP_LOGI(LOG_TAG, "ShipName: %s", shipName->valuestring);
-                lastAisData.shipName = strdup(shipName->valuestring);
+                snprintf(lastAisData.shipName, sizeof(lastAisData.shipName), "%s", shipName->valuestring);
             }
             else
             {
@@ -164,7 +162,7 @@ static void parse_openwaters_message(const esp_websocket_event_data_t *data)
         if (cJSON_IsString(timeUTC))
         {
             ESP_LOGI(LOG_TAG, "timeUTC: %s", timeUTC->valuestring);
-            lastAisData.time_utc = strdup(timeUTC->valuestring);
+            snprintf(lastAisData.time_utc, sizeof(lastAisData.time_utc), "%s", timeUTC->valuestring);
         }
         else
         {

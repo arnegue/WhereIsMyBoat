@@ -17,9 +17,9 @@ struct AIS_DATA
 {
     double longitude;       // Current longitude
     double latitude;        // Current latitude
-    char *time_utc;         // Timepoint of last AIS data
+    char time_utc[64];      // Timepoint of last AIS data
     int mmsi;               // MMSI of ship
-    char *shipName;         // Name of ship
+    char shipName[128];     // Name of ship
     enum Validity validity; // Validity of this struct
 };
 
