@@ -10,7 +10,7 @@
 #include "wifi_ui.h"
 #include "nvs_wrapper.h"
 #include "mmsi_setup_ui.h"
-#include "aisstream.h"
+#include "openwaters.h"
 #include "tile_downloader.h"
 
 // Tag for ESP-log functions
@@ -241,7 +241,7 @@ void app_main(void)
         store_mmsi(mmsi);
     }
     ESP_LOGI(LOG_TAG, "Loaded MMSI: %s", mmsi);
-    setup_aisstream(mmsi);
+    setup_openwaters(mmsi);
 
     // Add small widgets
     setup_copyright_box();

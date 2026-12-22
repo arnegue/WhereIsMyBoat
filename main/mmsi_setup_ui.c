@@ -3,7 +3,7 @@
 #include "esp_log.h"
 #include "wifi.h"
 #include "nvs_wrapper.h"
-#include "aisstream.h"
+#include "openwaters.h"
 #include "global.h"
 
 static const char *LOG_TAG = "MMSI_SETUP_UI";
@@ -51,7 +51,7 @@ static void keyboard_event_handler(lv_event_t *e)
             return;
         }
 
-        // notify aisstream
+        // notify OpenWaters
         set_mmsi(mmsi);
 
         // Close container

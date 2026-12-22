@@ -1,5 +1,5 @@
-#ifndef AISSTREAM_H_
-#define AISSTREAM_H_
+#ifndef OPENWATERS_H_
+#define OPENWATERS_H_
 
 #include <stdbool.h>
 #include "global.h"
@@ -12,7 +12,7 @@ enum Validity
     VALID
 };
 
-// Received data via AISStream
+// Received vessel data via OpenWaters
 struct AIS_DATA
 {
     double longitude;       // Current longitude
@@ -24,7 +24,7 @@ struct AIS_DATA
 };
 
 // Setup for web socket task
-void setup_aisstream(const char mmsi[MMSI_LENGTH]);
+void setup_openwaters(const char mmsi[MMSI_LENGTH]);
 
 // Sets new MMSI
 void set_mmsi(const char mmsi[MMSI_LENGTH]);
@@ -32,4 +32,4 @@ void set_mmsi(const char mmsi[MMSI_LENGTH]);
 // Returns last AIS-Data struct
 struct AIS_DATA *get_last_ais_data();
 
-#endif // AISSTREAM_H_
+#endif // OPENWATERS_H_

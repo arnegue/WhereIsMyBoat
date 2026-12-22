@@ -1,4 +1,4 @@
-#include "aisstream.h"
+#include "openwaters.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -7,6 +7,7 @@
 #include "esp_system.h"
 #include "esp_websocket_client.h"
 #include "esp_transport_ws.h"
+#include "esp_crt_bundle.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "cJSON.h"
@@ -14,7 +15,7 @@
 #include "config.h"
 #include "global.h"
 
-#define WEBSOCKET_URI "wss://stream.aisstream.io/v0/stream"
+#define OPENWATERS_WEBSOCKET_URI "wss://ais.openwaters.io/v0/stream"
 
 char ship_mmsi[MMSI_LENGTH];
 struct AIS_DATA lastAisData = {
@@ -26,10 +27,10 @@ struct AIS_DATA lastAisData = {
     .validity = NO_CONNECTION};
 
 bool sendSinceLastConnection = false;
-static const char *LOG_TAG = "aisstream";
+static const char *LOG_TAG = "openwaters";
 lv_obj_t *lastErrorPopup = NULL;
 
-void parseData(const esp_websocket_event_data_t *data)
+static void parse_openwaters_message(const esp_websocket_event_data_t *data)
 {
     ESP_LOGI(LOG_TAG, "Data Length: %d, OP-Code: %d, Data: %.*s", data->data_len, data->op_code, data->data_len, (char *)data->data_ptr);
     if (data->op_code != WS_TRANSPORT_OPCODES_TEXT && data->op_code != WS_TRANSPORT_OPCODES_BINARY)
@@ -88,7 +89,7 @@ void parseData(const esp_websocket_event_data_t *data)
         return;
     }
 
-    // At this point there are no AISStream errors anymore
+    // At this point there are no OpenWaters errors anymore
     if (lastErrorPopup)
     {
         lv_obj_del(lastErrorPopup);
@@ -183,7 +184,7 @@ void parseData(const esp_websocket_event_data_t *data)
 }
 
 // WebSocket Event Handler
-static void websocket_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+static void openwaters_websocket_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     const esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
 
@@ -205,7 +206,7 @@ static void websocket_event_handler(void *arg, esp_event_base_t event_base, int3
         break;
     case WEBSOCKET_EVENT_DATA:
         ESP_LOGI(LOG_TAG, "Received WebSocket Data");
-        parseData(data);
+        parse_openwaters_message(data);
         break;
     case WEBSOCKET_EVENT_ERROR:
         ESP_LOGE(LOG_TAG, "WebSocket Error");
@@ -218,14 +219,15 @@ static void websocket_event_handler(void *arg, esp_event_base_t event_base, int3
     }
 }
 
-void websocket_task(void *)
+static void openwaters_websocket_task(void *)
 {
     esp_websocket_client_config_t websocket_cfg = {
-        .uri = WEBSOCKET_URI,
-        .skip_cert_common_name_check = true};
+        .uri = OPENWATERS_WEBSOCKET_URI,
+        .user_agent = "WhereIsMyBoat/1.0 (https://github.com/arnegue/WhereIsMyBoat)",
+        .crt_bundle_attach = esp_crt_bundle_attach};
 
     esp_websocket_client_handle_t client = esp_websocket_client_init(&websocket_cfg);
-    esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, websocket_event_handler, NULL);
+    esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, openwaters_websocket_event_handler, NULL);
 
     // Start the WebSocket client
     esp_websocket_client_start(client);
@@ -234,10 +236,10 @@ void websocket_task(void *)
     {
         if (esp_websocket_client_is_connected(client) && !sendSinceLastConnection)
         {
-            const uint8_t MAX_SIZE = 255;
+            const uint16_t MAX_SIZE = 512;
             char msg[MAX_SIZE];
-            snprintf(msg, MAX_SIZE, "{\"APIKey\":\"" AISSTREAM_API_KEY "\",\"BoundingBoxes\":[[[-90,-180],[90,180]]],\"FiltersShipMMSI\":[\"%s\"]}", ship_mmsi);
-            ESP_LOGI(LOG_TAG, "Sending: %s", msg);
+            snprintf(msg, MAX_SIZE, "{\"APIKey\":\"" OPENWATERS_API_KEY "\",\"BoundingBoxes\":[[[-90,-180],[90,180]]],\"FiltersShipMMSI\":[\"%s\"]}", ship_mmsi);
+            ESP_LOGI(LOG_TAG, "Sending subscription for MMSI %s", ship_mmsi);
             esp_websocket_client_send_text(client, msg, strlen(msg), portMAX_DELAY);
             sendSinceLastConnection = true;
         }
@@ -255,11 +257,11 @@ void set_mmsi(const char mmsi[MMSI_LENGTH])
     sendSinceLastConnection = false; // bad way to notify thread
 }
 
-void setup_aisstream(const char mmsi[MMSI_LENGTH])
+void setup_openwaters(const char mmsi[MMSI_LENGTH])
 {
     set_mmsi(mmsi);
     // Start WebSocket task
-    xTaskCreate(&websocket_task, "websocket_task", 8192, NULL, 5, NULL);
+    xTaskCreate(&openwaters_websocket_task, "openwaters_task", 8192, NULL, 5, NULL);
 }
 
 struct AIS_DATA *get_last_ais_data()
