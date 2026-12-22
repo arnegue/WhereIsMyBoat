@@ -146,7 +146,7 @@ void show_tiles()
 }
 
 // Gets called every time a pixel of that PNG-data got converted. Converts each pixel int o a lv_color-object and puts it into convertedImageData-buffer
-void on_draw(pngle_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint8_t rgba[4])
+void on_draw(pngle_t *, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t rgba[4])
 {
     uint8_t r = rgba[0]; // 0 - 255
     uint8_t g = rgba[1]; // 0 - 255
