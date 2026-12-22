@@ -6,6 +6,7 @@
 #include "lvgl.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "pngle.h"
 #include "smallBoat.c"
 
@@ -19,7 +20,7 @@
 #define IMAGE_WIDTH (TILES_PER_COLUMN * TILE_SIZE)
 #define IMAGE_HEIGHT (TILES_PER_ROW * TILE_SIZE)
 
-#define TILE_URL_TEMPLATE "http://tile.openstreetmap.org/%d/%d/%d.png"
+#define TILE_URL_TEMPLATE "https://tile.openstreetmap.org/%d/%d/%d.png"
 
 static const char *LOG_TAG = "TileDownloader";
 
@@ -157,8 +158,10 @@ void on_draw(pngle_t *, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t rg
 }
 
 // Downloads a tile and puts it into given buffer
-esp_err_t download_tile(const int x_tile, const int y_tile, const int zoom)
+static esp_err_t download_tile(const int x_tile, const int y_tile, const int zoom, size_t *data_size)
 {
+    *data_size = 0;
+
     if (wifi_get_state() != CONNECTED)
     {
         ESP_LOGE(LOG_TAG, "Not Downloading. Currently not connected");
@@ -170,10 +173,17 @@ esp_err_t download_tile(const int x_tile, const int y_tile, const int zoom)
 
     esp_http_client_config_t config = {
         .url = url,
-        .timeout_ms = 5000};
+        .timeout_ms = 5000,
+        .crt_bundle_attach = esp_crt_bundle_attach};
     esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL)
+    {
+        ESP_LOGE(LOG_TAG, "Failed to initialize HTTP client for %s", url);
+        return ESP_FAIL;
+    }
     esp_http_client_set_header(client, "User-Agent", "ESP32-OSM-TileDownloader/1.0");
 
+    esp_err_t result = ESP_FAIL;
     esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK)
     {
@@ -181,23 +191,45 @@ esp_err_t download_tile(const int x_tile, const int y_tile, const int zoom)
         return err;
     }
 
-    int headerResult = (int)esp_http_client_fetch_headers(client);
-    if (headerResult < 0)
+    int64_t content_length = esp_http_client_fetch_headers(client);
+    int status_code = esp_http_client_get_status_code(client);
+    if (status_code != 200)
     {
-        int statusCode = esp_http_client_get_status_code(client);
-        ESP_LOGE(LOG_TAG, "Problem in esp_http_client_fetch_headers (%s): %d. StatusCode: %d", url, headerResult, statusCode);
-        return ESP_FAIL;
+        ESP_LOGE(LOG_TAG, "Tile request failed (%s): HTTP %d", url, status_code);
     }
-    int clientReadResult = esp_http_client_read(client, (char *)httpData, headerResult);
-    if (clientReadResult < 0)
+    else if (content_length <= 0 || (uint64_t)content_length > sizeof(httpData))
     {
-        ESP_LOGE(LOG_TAG, "Problem in esp_http_client_read %d", clientReadResult);
-        return ESP_FAIL;
+        ESP_LOGE(LOG_TAG, "Invalid tile response size for %s: %lld bytes", url, (long long)content_length);
     }
+    else
+    {
+        size_t received = 0;
+        bool response_complete = true;
+        while (received < (size_t)content_length)
+        {
+            int bytes_read = esp_http_client_read(client, (char *)httpData + received, (int)((size_t)content_length - received));
+            if (bytes_read <= 0)
+            {
+                ESP_LOGE(LOG_TAG, "Incomplete tile response for %s: received %u of %lld bytes", url, (unsigned)received, (long long)content_length);
+                response_complete = false;
+                break;
+            }
+            received += (size_t)bytes_read;
+        }
+        if (response_complete)
+        {
+            *data_size = received;
+            result = ESP_OK;
+        }
+    }
+
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    ESP_LOGI(LOG_TAG, "Download okay of url %s", url);
-    return ESP_OK;
+    if (result == ESP_OK)
+    {
+        ESP_LOGI(LOG_TAG, "Downloaded %u bytes from %s", (unsigned)*data_size, url);
+    }
+    return result;
 }
 
 esp_err_t setup_tile_downloader()
@@ -237,13 +269,15 @@ esp_err_t download_and_display_image(const double latitude, const double longitu
         {
             int xTile = baseX + column - 1; // -1 so that the current position is in the middle
             int yTile = baseY + row;
+            size_t tile_data_size;
 
-            if (download_tile(xTile, yTile, zoom) == ESP_OK)
+            if (download_tile(xTile, yTile, zoom, &tile_data_size) == ESP_OK)
             {
-                int fed = pngle_feed(pngle_handle, httpData, TILE_PIXELS);
-                if (fed < 0)
+                int fed = pngle_feed(pngle_handle, httpData, tile_data_size);
+                if (fed < 0 || (size_t)fed != tile_data_size)
                 {
-                    ESP_LOGI(LOG_TAG, "PNGLE_Error: %s", pngle_error(pngle_handle));
+                    ESP_LOGE(LOG_TAG, "PNG decode failed for tile %d/%d: %s (consumed %d of %u bytes)",
+                             zoom, xTile, pngle_error(pngle_handle), fed, (unsigned)tile_data_size);
                     ret = ESP_FAIL;
                 }
                 pngle_reset(pngle_handle);
