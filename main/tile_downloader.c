@@ -1,12 +1,19 @@
 #include "tile_downloader.h"
 
+#include <errno.h>
 #include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 #include "wifi.h"
 #include "lvgl.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "esp_timer.h"
 #include "pngle.h"
 #include "smallBoat.c"
 
@@ -16,13 +23,43 @@
 #define TILES_PER_COLUMN 3
 #define TILES_PER_ROW 2
 #define TILES_COUNT (TILES_PER_COLUMN * TILES_PER_ROW)
+#define TILE_CACHE_COUNT (TILES_COUNT * 2)
 
 #define IMAGE_WIDTH (TILES_PER_COLUMN * TILE_SIZE)
 #define IMAGE_HEIGHT (TILES_PER_ROW * TILE_SIZE)
 
 #define TILE_URL_TEMPLATE "https://tile.openstreetmap.org/%d/%d/%d.png"
+#define TILE_CACHE_TTL_US (7ULL * 24 * 60 * 60 * 1000000)
+#define TILE_CACHE_ETAG_SIZE 128
+#define TILE_CACHE_LAST_MODIFIED_SIZE 64
 
 static const char *LOG_TAG = "TileDownloader";
+
+typedef struct
+{
+    int zoom;
+    int x;
+    int y;
+    uint8_t *data;
+    size_t data_size;
+    uint64_t cached_at_us;
+    uint64_t last_used_us;
+    uint64_t max_age_us;
+    char etag[TILE_CACHE_ETAG_SIZE];
+    char last_modified[TILE_CACHE_LAST_MODIFIED_SIZE];
+} tile_cache_entry_t;
+
+typedef struct
+{
+    bool no_store;
+    bool no_cache;
+    bool max_age_seen;
+    uint64_t max_age_us;
+    char etag[TILE_CACHE_ETAG_SIZE];
+    char last_modified[TILE_CACHE_LAST_MODIFIED_SIZE];
+    char date[40];
+    char expires[40];
+} tile_response_headers_t;
 
 static lv_obj_t *img_widgets[TILES_COUNT] = {NULL}; // Array to hold image widgets
 static lv_img_dsc_t img_descs[TILES_COUNT];         // Array to hold image descriptors
@@ -30,6 +67,7 @@ static lv_color_t *image_buffers[TILES_COUNT];      // Buffers for image data
 static lv_obj_t *shipMarker = NULL;                 // Ship position marked on map
 static uint8_t httpData[TILE_PIXELS];               // Buffer for http
 static pngle_t *pngle_handle;
+static tile_cache_entry_t tile_cache[TILE_CACHE_COUNT];
 
 static size_t pixel_index = 0;             // Index to keep track of the current pixel in a tile
 static uint8_t tile_index = 0;             // Index to keep track of current tile
@@ -157,10 +195,295 @@ void on_draw(pngle_t *, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t rg
     pixel_index = (pixel_index + 1) % TILE_PIXELS;
 }
 
+static void copy_header_value(char *destination, size_t destination_size, const char *value)
+{
+    if (destination_size > 0)
+    {
+        snprintf(destination, destination_size, "%s", value);
+    }
+}
+
+static void parse_cache_control(const char *value, tile_response_headers_t *headers)
+{
+    const char *directive = value;
+    while (*directive != '\0')
+    {
+        while (*directive == ',' || *directive == ' ' || *directive == '\t')
+        {
+            directive++;
+        }
+        if (*directive == '\0')
+        {
+            break;
+        }
+
+        const char *end = strchr(directive, ',');
+        size_t length = end == NULL ? strlen(directive) : (size_t)(end - directive);
+        while (length > 0 && (directive[length - 1] == ' ' || directive[length - 1] == '\t'))
+        {
+            length--;
+        }
+
+        if (length == 8 && strncasecmp(directive, "no-store", length) == 0)
+        {
+            headers->no_store = true;
+        }
+        else if (length >= 8 && strncasecmp(directive, "no-cache", 8) == 0 &&
+                 (length == 8 || directive[8] == '='))
+        {
+            headers->no_cache = true;
+        }
+        else if (length > 8 && strncasecmp(directive, "max-age=", 8) == 0)
+        {
+            char age_value[24];
+            size_t age_length = length - 8;
+            if (age_length < sizeof(age_value))
+            {
+                memcpy(age_value, directive + 8, age_length);
+                age_value[age_length] = '\0';
+
+                char *parse_end;
+                errno = 0;
+                unsigned long long seconds = strtoull(age_value, &parse_end, 10);
+                if (errno != ERANGE && parse_end != age_value && *parse_end == '\0' &&
+                    seconds <= UINT64_MAX / 1000000ULL)
+                {
+                    headers->max_age_seen = true;
+                    headers->max_age_us = (uint64_t)seconds * 1000000ULL;
+                }
+            }
+        }
+
+        if (end == NULL)
+        {
+            break;
+        }
+        directive = end + 1;
+    }
+}
+
+static esp_err_t tile_http_event_handler(esp_http_client_event_t *event)
+{
+    if (event->event_id != HTTP_EVENT_ON_HEADER || event->user_data == NULL || event->header_key == NULL)
+    {
+        return ESP_OK;
+    }
+
+    tile_response_headers_t *headers = (tile_response_headers_t *)event->user_data;
+    if (strcasecmp(event->header_key, "Cache-Control") == 0 && event->header_value != NULL)
+    {
+        parse_cache_control(event->header_value, headers);
+    }
+    else if (strcasecmp(event->header_key, "ETag") == 0 && event->header_value != NULL)
+    {
+        copy_header_value(headers->etag, sizeof(headers->etag), event->header_value);
+    }
+    else if (strcasecmp(event->header_key, "Last-Modified") == 0 && event->header_value != NULL)
+    {
+        copy_header_value(headers->last_modified, sizeof(headers->last_modified), event->header_value);
+    }
+    else if (strcasecmp(event->header_key, "Date") == 0 && event->header_value != NULL)
+    {
+        copy_header_value(headers->date, sizeof(headers->date), event->header_value);
+    }
+    else if (strcasecmp(event->header_key, "Expires") == 0 && event->header_value != NULL)
+    {
+        copy_header_value(headers->expires, sizeof(headers->expires), event->header_value);
+    }
+    return ESP_OK;
+}
+
+static bool is_leap_year(const int year)
+{
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+static bool parse_http_date(const char *date, int64_t *epoch_seconds)
+{
+    char month_name[4];
+    char timezone[4];
+    int day;
+    int year;
+    int hour;
+    int minute;
+    int second;
+    if (sscanf(date, "%*3[^,], %d %3s %d %d:%d:%d %3s",
+               &day, month_name, &year, &hour, &minute, &second, timezone) != 7 ||
+        strcmp(timezone, "GMT") != 0 || year < 1970 || year > 9999 ||
+        day < 1 || day > 31 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 60)
+    {
+        return false;
+    }
+
+    static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int month = 0;
+    for (int i = 0; i < 12; i++)
+    {
+        if (strncasecmp(month_name, months[i], 3) == 0)
+        {
+            month = i + 1;
+            break;
+        }
+    }
+    if (month == 0)
+    {
+        return false;
+    }
+
+    int64_t days = 0;
+    for (int current_year = 1970; current_year < year; current_year++)
+    {
+        days += is_leap_year(current_year) ? 366 : 365;
+    }
+
+    static const int days_per_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    for (int current_month = 1; current_month < month; current_month++)
+    {
+        days += days_per_month[current_month - 1];
+        if (current_month == 2 && is_leap_year(year))
+        {
+            days++;
+        }
+    }
+    int max_day = days_per_month[month - 1] + (month == 2 && is_leap_year(year));
+    if (day > max_day)
+    {
+        return false;
+    }
+
+    days += day - 1;
+    *epoch_seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    return true;
+}
+
+static uint64_t get_cache_max_age_us(const tile_response_headers_t *headers)
+{
+    if (headers->no_cache)
+    {
+        return 0;
+    }
+    if (headers->max_age_seen)
+    {
+        return headers->max_age_us;
+    }
+
+    int64_t date_seconds;
+    int64_t expires_seconds;
+    if (headers->date[0] != '\0' && headers->expires[0] != '\0' &&
+        parse_http_date(headers->date, &date_seconds) &&
+        parse_http_date(headers->expires, &expires_seconds))
+    {
+        if (expires_seconds <= date_seconds)
+        {
+            return 0;
+        }
+        return (uint64_t)(expires_seconds - date_seconds) * 1000000ULL;
+    }
+    return TILE_CACHE_TTL_US;
+}
+
+static tile_cache_entry_t *find_cached_tile(const int zoom, const int x, const int y)
+{
+    for (size_t i = 0; i < TILE_CACHE_COUNT; i++)
+    {
+        if (tile_cache[i].data != NULL && tile_cache[i].zoom == zoom &&
+            tile_cache[i].x == x && tile_cache[i].y == y)
+        {
+            return &tile_cache[i];
+        }
+    }
+    return NULL;
+}
+
+static void remove_cached_tile(tile_cache_entry_t *entry)
+{
+    if (entry->data != NULL)
+    {
+        heap_caps_free(entry->data);
+    }
+    memset(entry, 0, sizeof(*entry));
+}
+
+static tile_cache_entry_t *get_cache_slot(const int zoom, const int x, const int y)
+{
+    tile_cache_entry_t *oldest_entry = &tile_cache[0];
+    for (size_t i = 0; i < TILE_CACHE_COUNT; i++)
+    {
+        tile_cache_entry_t *entry = &tile_cache[i];
+        if (entry->data == NULL || (entry->zoom == zoom && entry->x == x && entry->y == y))
+        {
+            return entry;
+        }
+        if (entry->last_used_us < oldest_entry->last_used_us)
+        {
+            oldest_entry = entry;
+        }
+    }
+    return oldest_entry;
+}
+
+static bool is_cached_tile_fresh(const tile_cache_entry_t *entry, const uint64_t now_us)
+{
+    return entry != NULL && entry->data != NULL && entry->max_age_us > 0 &&
+           now_us - entry->cached_at_us < entry->max_age_us;
+}
+
+static void store_cached_tile(const int zoom, const int x, const int y, const size_t data_size,
+                              const tile_response_headers_t *headers, const uint64_t now_us)
+{
+    if (headers->no_store)
+    {
+        tile_cache_entry_t *entry = find_cached_tile(zoom, x, y);
+        if (entry != NULL)
+        {
+            remove_cached_tile(entry);
+        }
+        return;
+    }
+
+    uint8_t *data_copy = heap_caps_malloc(data_size, MALLOC_CAP_SPIRAM);
+    if (data_copy == NULL)
+    {
+        ESP_LOGW(LOG_TAG, "RAM cache allocation failed for tile %d/%d/%d", zoom, x, y);
+        return;
+    }
+    memcpy(data_copy, httpData, data_size);
+
+    tile_cache_entry_t *entry = get_cache_slot(zoom, x, y);
+    if (entry->data != NULL)
+    {
+        heap_caps_free(entry->data);
+    }
+    memset(entry, 0, sizeof(*entry));
+    entry->zoom = zoom;
+    entry->x = x;
+    entry->y = y;
+    entry->data = data_copy;
+    entry->data_size = data_size;
+    entry->cached_at_us = now_us;
+    entry->last_used_us = now_us;
+    entry->max_age_us = get_cache_max_age_us(headers);
+    copy_header_value(entry->etag, sizeof(entry->etag), headers->etag);
+    copy_header_value(entry->last_modified, sizeof(entry->last_modified), headers->last_modified);
+}
+
 // Downloads a tile and puts it into given buffer
 static esp_err_t download_tile(const int x_tile, const int y_tile, const int zoom, size_t *data_size)
 {
     *data_size = 0;
+
+    uint64_t now_us = (uint64_t)esp_timer_get_time();
+    tile_cache_entry_t *cached_tile = find_cached_tile(zoom, x_tile, y_tile);
+    if (is_cached_tile_fresh(cached_tile, now_us))
+    {
+        memcpy(httpData, cached_tile->data, cached_tile->data_size);
+        *data_size = cached_tile->data_size;
+        cached_tile->last_used_us = now_us;
+        ESP_LOGI(LOG_TAG, "Tile cache hit for %d/%d/%d", zoom, x_tile, y_tile);
+        return ESP_OK;
+    }
 
     if (wifi_get_state() != CONNECTED)
     {
@@ -171,29 +494,78 @@ static esp_err_t download_tile(const int x_tile, const int y_tile, const int zoo
     char url[128];
     snprintf(url, sizeof(url), TILE_URL_TEMPLATE, zoom, x_tile, y_tile);
 
+    tile_response_headers_t response_headers = {0};
     esp_http_client_config_t config = {
         .url = url,
         .timeout_ms = 5000,
-        .crt_bundle_attach = esp_crt_bundle_attach};
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .event_handler = tile_http_event_handler,
+        .user_data = &response_headers};
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL)
     {
         ESP_LOGE(LOG_TAG, "Failed to initialize HTTP client for %s", url);
         return ESP_FAIL;
     }
-    esp_http_client_set_header(client, "User-Agent", "ESP32-OSM-TileDownloader/1.0");
 
-    esp_err_t result = ESP_FAIL;
-    esp_err_t err = esp_http_client_open(client, 0);
+    esp_err_t err = esp_http_client_set_header(client, "User-Agent", "WhereIsMyBoat/1.0 (+https://github.com/arnegue/WhereIsMyBoat; contact: arne-@hotmail.de)");
+    if (err == ESP_OK && cached_tile != NULL && cached_tile->etag[0] != '\0')
+    {
+        err = esp_http_client_set_header(client, "If-None-Match", cached_tile->etag);
+    }
+    if (err == ESP_OK && cached_tile != NULL && cached_tile->last_modified[0] != '\0')
+    {
+        err = esp_http_client_set_header(client, "If-Modified-Since", cached_tile->last_modified);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(LOG_TAG, "Failed to set request headers for %s: %s", url, esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return err;
+    }
+
+    err = esp_http_client_open(client, 0);
     if (err != ESP_OK)
     {
         esp_http_client_cleanup(client);
         return err;
     }
 
+    esp_err_t result = ESP_FAIL;
     int64_t content_length = esp_http_client_fetch_headers(client);
     int status_code = esp_http_client_get_status_code(client);
-    if (status_code != 200)
+    if (status_code == 304 && cached_tile != NULL && cached_tile->data != NULL)
+    {
+        memcpy(httpData, cached_tile->data, cached_tile->data_size);
+        *data_size = cached_tile->data_size;
+        uint64_t response_time_us = (uint64_t)esp_timer_get_time();
+        cached_tile->cached_at_us = response_time_us;
+        cached_tile->last_used_us = response_time_us;
+        if (response_headers.no_cache)
+        {
+            cached_tile->max_age_us = 0;
+        }
+        else if (response_headers.max_age_seen ||
+                 (response_headers.date[0] != '\0' && response_headers.expires[0] != '\0'))
+        {
+            cached_tile->max_age_us = get_cache_max_age_us(&response_headers);
+        }
+        if (response_headers.etag[0] != '\0')
+        {
+            copy_header_value(cached_tile->etag, sizeof(cached_tile->etag), response_headers.etag);
+        }
+        if (response_headers.last_modified[0] != '\0')
+        {
+            copy_header_value(cached_tile->last_modified, sizeof(cached_tile->last_modified), response_headers.last_modified);
+        }
+        if (response_headers.no_store)
+        {
+            remove_cached_tile(cached_tile);
+        }
+        result = ESP_OK;
+        ESP_LOGI(LOG_TAG, "Tile not modified; using cached %d/%d/%d", zoom, x_tile, y_tile);
+    }
+    else if (status_code != 200)
     {
         ESP_LOGE(LOG_TAG, "Tile request failed (%s): HTTP %d", url, status_code);
     }
@@ -220,6 +592,8 @@ static esp_err_t download_tile(const int x_tile, const int y_tile, const int zoo
         {
             *data_size = received;
             result = ESP_OK;
+            uint64_t response_time_us = (uint64_t)esp_timer_get_time();
+            store_cached_tile(zoom, x_tile, y_tile, received, &response_headers, response_time_us);
         }
     }
 
