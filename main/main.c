@@ -3,6 +3,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "lvgl.h"
 
 #include "display.h"
@@ -17,9 +18,10 @@
 // Tag for ESP-log functions
 static const char *LOG_TAG = "main";
 
-#define MAX_ZOOM_LEVEL 19 // Actually it's 20, but then we have a problem that it won't fit in 2*3 tiles
-#define MIN_ZOOM_LEVEL 0  // Minimum
-int currentZoom = 10;     // Current zoom Level (needs to be stored outside for zoom button callbacks)
+#define MAX_ZOOM_LEVEL 19                                 // Actually it's 20, but then we have a problem that it won't fit in 2*3 tiles
+#define MIN_ZOOM_LEVEL 0                                  // Minimum
+#define TILE_DOWNLOAD_RETRY_DELAY_US (10LL * 1000 * 1000) // Retry after x seconds if any tile download fails
+uint8_t currentZoom = 10;                                 // Current zoom Level (needs to be stored outside for zoom button callbacks)
 
 // Gets called if zoom in button event occurred. Increases zoom
 void zoom_in_button_callback(lv_event_t *)
@@ -34,7 +36,7 @@ void zoom_in_button_callback(lv_event_t *)
 // Gets called if zoom out button event occurred. Decreases zoom
 void zoom_out_button_callback(lv_event_t *)
 {
-    if (currentZoom >= MIN_ZOOM_LEVEL)
+    if (currentZoom > MIN_ZOOM_LEVEL)
     {
         currentZoom--;
     }
@@ -66,6 +68,7 @@ void decimal_to_dms(const double decimal, char *result, const bool isLat)
     sprintf(result, "%c %d°%02d'%02.0f", direction, degrees, minutes, seconds);
 }
 
+// Helper to create a button with an icon, position and event callback
 lv_obj_t *create_button(lv_obj_t *parent, const void *icon, const lv_coord_t x_pos, const lv_coord_t y_pos, lv_event_cb_t event_cb)
 {
     // Create a button on the screen
@@ -146,6 +149,7 @@ lv_obj_t *setup_boat_info_box()
     return label;
 }
 
+// Sets up a copyright box at the bottom right of the screen
 void setup_copyright_box()
 {
     // Create white container
@@ -235,15 +239,23 @@ esp_err_t download_tiles(const double latitude, const double longitude, const in
 void app_main(void)
 {
     ESP_LOGI(LOG_TAG, "Starting up");
+
+    // Set some default helper values for previous position and zoom level
     double prevLatitude = 0;
     double prevLongitude = 0;
-    int prevZoom = currentZoom;
+    uint8_t prevZoom = currentZoom;
 
+    // Wifi setup
     wifi_init();
     wifi_connect_last_saved(false);
 
+    // Display setup
     init_display();
+
+    // Tile downloader setup
     setup_tile_downloader();
+
+    // Open Waters setup with last stored MMSI or default if none stored
     char mmsi[MMSI_LENGTH];
     if (get_last_stored_mmsi(mmsi) != ESP_OK)
     {
@@ -270,6 +282,7 @@ void app_main(void)
     ESP_LOGI(LOG_TAG, "Loaded last position: %f / %f", prevLatitude, prevLongitude);
 
     bool initialDownload = false;
+    int64_t nextTileDownloadRetryUs = 0;
 
     esp_err_t downloadRet = ESP_OK;
     while (1)
@@ -291,10 +304,20 @@ void app_main(void)
                     store_position(aisData->latitude, aisData->longitude);
                 }
 
-                if (new_tiles_for_position_needed(prevLatitude, prevLongitude, prevZoom, aisData->latitude, aisData->longitude, currentZoom))
+                if (new_tiles_for_position_needed(prevLatitude, prevLongitude, prevZoom, aisData->latitude, aisData->longitude, currentZoom) &&
+                    esp_timer_get_time() >= nextTileDownloadRetryUs)
                 {
                     ESP_LOGI(LOG_TAG, "New position, updating map with new tiles...");
                     downloadRet = download_tiles(aisData->latitude, aisData->longitude, currentZoom);
+                    if (downloadRet != ESP_OK)
+                    {
+                        nextTileDownloadRetryUs = esp_timer_get_time() + TILE_DOWNLOAD_RETRY_DELAY_US;
+                        ESP_LOGW(LOG_TAG, "Map download failed; retrying in %d seconds", (int)(TILE_DOWNLOAD_RETRY_DELAY_US / 1000000));
+                    }
+                    else
+                    {
+                        nextTileDownloadRetryUs = 0;
+                    }
                 }
                 // Position changed (zoom didn't) but not enough for new tiles to download
                 else if (positionChanged)
@@ -309,18 +332,29 @@ void app_main(void)
 
                 update_text_label(boat_info_box, aisData);
 
-                prevZoom = currentZoom;
                 if (downloadRet == ESP_OK)
                 {
+                    prevZoom = currentZoom;
                     prevLatitude = aisData->latitude;
                     prevLongitude = aisData->longitude;
                 }
             }
             // Invalid data, but: zoom changed or there was no initial download yet
-            else if (((prevZoom != currentZoom) || (!initialDownload)) && (download_tiles(prevLatitude, prevLongitude, currentZoom) == ESP_OK))
+            else if (((prevZoom != currentZoom) || (!initialDownload)) &&
+                     esp_timer_get_time() >= nextTileDownloadRetryUs)
             {
-                initialDownload = true;
-                prevZoom = currentZoom;
+                esp_err_t initialDownloadRet = download_tiles(prevLatitude, prevLongitude, currentZoom);
+                if (initialDownloadRet == ESP_OK)
+                {
+                    initialDownload = true;
+                    prevZoom = currentZoom;
+                    nextTileDownloadRetryUs = 0;
+                }
+                else
+                {
+                    nextTileDownloadRetryUs = esp_timer_get_time() + TILE_DOWNLOAD_RETRY_DELAY_US;
+                    ESP_LOGW(LOG_TAG, "Initial map download failed; retrying in 30 seconds");
+                }
             }
             aisValidity = aisData->validity;
         }
